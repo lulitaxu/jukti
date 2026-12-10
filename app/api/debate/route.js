@@ -13,11 +13,33 @@ const MODEL = "gemini-2.0-flash";
 const RATE_LIMIT = 30;
 const RATE_WINDOW_MS = 10 * 60 * 1000;
 const MAX_TRANSCRIPT_ITEMS = 25;
+const MAX_HITS = 10000;
+const DEFAULT_DAILY_PROVIDER_CAP = 500;
 
 const hits = new Map();
 
+function clientIp(request) {
+  const fwd = request.headers.get("x-forwarded-for") || "";
+  return fwd.split(",").pop().trim() || request.headers.get("x-real-ip") || "unknown";
+}
+
+function cleanupHits(now) {
+  if (hits.size <= MAX_HITS) return;
+  for (const [k, v] of hits) {
+    if (now > v.resetAt) hits.delete(k);
+  }
+  if (hits.size > MAX_HITS) {
+    const byAge = [...hits.entries()].sort((a, b) => a[1].resetAt - b[1].resetAt);
+    for (const [k] of byAge) {
+      if (hits.size <= MAX_HITS) break;
+      hits.delete(k);
+    }
+  }
+}
+
 function rateLimited(ip) {
   const now = Date.now();
+  cleanupHits(now);
   const entry = hits.get(ip);
   if (!entry || now > entry.resetAt) {
     hits.set(ip, { count: 1, resetAt: now + RATE_WINDOW_MS });
@@ -25,6 +47,20 @@ function rateLimited(ip) {
   }
   entry.count += 1;
   return entry.count > RATE_LIMIT;
+}
+
+let budgetDay = "";
+let budgetCount = 0;
+
+function consumeProviderBudget() {
+  const cap = Number(process.env.JUKTI_DAILY_PROVIDER_CAP) || DEFAULT_DAILY_PROVIDER_CAP;
+  const today = new Date().toISOString().slice(0, 10);
+  if (today !== budgetDay) {
+    budgetDay = today;
+    budgetCount = 0;
+  }
+  budgetCount += 1;
+  return budgetCount <= cap;
 }
 
 function fail(status, en, bn, language) {
@@ -207,10 +243,10 @@ async function callGemini(apiKey, prompt) {
   const timer = setTimeout(() => controller.abort(), 45000);
   try {
     const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent?key=${apiKey}`,
+      `https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent`,
       {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
         signal: controller.signal,
         body: JSON.stringify({
           contents: [{ role: "user", parts: [{ text: prompt }] }],
@@ -244,7 +280,7 @@ export async function POST(request) {
 
   const language = body && body.language === "bn" ? "bn" : "en";
 
-  const ip = (request.headers.get("x-forwarded-for") || "unknown").split(",")[0].trim();
+  const ip = clientIp(request);
   if (rateLimited(ip)) {
     return fail(
       429,
@@ -270,6 +306,15 @@ export async function POST(request) {
       503,
       "The AI opponent is not set up yet. The debate service needs its API key before it can run.",
       "এআই প্রতিপক্ষ এখনও সেটআপ হয়নি। সার্ভিসটি চালাতে API key প্রয়োজন।",
+      input.language
+    );
+  }
+
+  if (!consumeProviderBudget()) {
+    return fail(
+      503,
+      "The AI opponent has reached its daily limit. Please try again tomorrow.",
+      "এআই প্রতিপক্ষ আজকের দৈনিক সীমায় পৌঁছে গেছে। আগামীকাল আবার চেষ্টা করুন।",
       input.language
     );
   }
